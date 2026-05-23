@@ -1,0 +1,795 @@
+import os
+import json
+import subprocess
+import pygame
+import customtkinter as ctk
+import re
+import threading
+import cv2
+import numpy as np
+import time
+import torch
+from tkinter import filedialog, colorchooser, messagebox
+from faster_whisper import WhisperModel
+from difflib import SequenceMatcher
+from mutagen.mp3 import MP3
+from mutagen.wave import WAVE
+from PIL import Image, ImageTk, ImageFilter, ImageDraw, ImageFont
+
+# --- rapidfuzz ---
+RAPIDFUZZ_OK = False
+try:
+    from rapidfuzz import fuzz as _fuzz
+    RAPIDFUZZ_OK = True
+    def _word_similarity(a: str, b: str) -> float:
+        return _fuzz.ratio(a, b)
+except ImportError:
+    def _word_similarity(a: str, b: str) -> float:
+        if a == b: return 100.0
+        if not a or not b: return 0.0
+        from difflib import SequenceMatcher as _SM
+        return _SM(None, a, b).ratio() * 100
+
+W, H = 450, 800
+FPS  = 60
+ctk.set_appearance_mode("dark")
+_text_cache: dict = {}
+
+# ---------------------------------------------------------------------------
+# DTW
+# ---------------------------------------------------------------------------
+
+def align_words_dtw(file_words, det_words):
+    n, m = len(file_words), len(det_words)
+    if n == 0 or m == 0:
+        return []
+    INF  = float('inf')
+    band = max(30, abs(n - m) + 15)
+    dp   = [[INF] * m for _ in range(n)]
+
+    def cost(i, j):
+        return 100 - _word_similarity(file_words[i]['text'], det_words[j]['text'])
+
+    dp[0][0] = cost(0, 0)
+    for i in range(n):
+        for j in range(max(0, i - band), min(m, i + band + 1)):
+            if i == 0 and j == 0: continue
+            c, prev = cost(i, j), INF
+            if i > 0 and j > 0 and dp[i-1][j-1] < INF: prev = min(prev, dp[i-1][j-1])
+            if i > 0          and dp[i-1][j]   < INF: prev = min(prev, dp[i-1][j])
+            if j > 0          and dp[i][j-1]   < INF: prev = min(prev, dp[i][j-1])
+            if prev < INF: dp[i][j] = c + prev
+
+    if dp[n-1][m-1] == INF:
+        return _fallback_sm(file_words, det_words)
+
+    path, i, j = [], n - 1, m - 1
+    while i > 0 or j > 0:
+        path.append((i, j))
+        opts = []
+        if i > 0 and j > 0 and dp[i-1][j-1] < INF: opts.append((dp[i-1][j-1], i-1, j-1))
+        if i > 0          and dp[i-1][j]   < INF: opts.append((dp[i-1][j],   i-1, j))
+        if j > 0          and dp[i][j-1]   < INF: opts.append((dp[i][j-1],   i,   j-1))
+        if not opts: break
+        _, i, j = min(opts)
+    path.append((0, 0))
+    path.reverse()
+    return path
+
+
+def _fallback_sm(file_words, det_words):
+    matcher = SequenceMatcher(None,
+        [w['text'] for w in file_words],
+        [w['text'] for w in det_words])
+    return [(fi, di)
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes()
+            if tag == 'equal'
+            for fi, di in zip(range(i1, i2), range(j1, j2))]
+
+
+# ---------------------------------------------------------------------------
+# Размещение пропущенных слов
+# ---------------------------------------------------------------------------
+
+SINGING_GAP = 1.5
+WORD_SLOT   = 0.18
+
+def place_missing_words(chunk, left_end, right_start):
+    if not chunk: return []
+    gap = right_start - left_end
+    if gap < SINGING_GAP:
+        total_chars = sum(max(1, len(w['text'])) for w in chunk)
+        result, t = [], left_end
+        for w in chunk:
+            dur = gap * max(1, len(w['text'])) / total_chars
+            result.append({'text': w['raw'], 'line_idx': w['line_idx'],
+                           'start': round(t, 4), 'end': round(t + dur * 0.85, 4)})
+            t += dur
+        return result
+    else:
+        result, t = [], left_end
+        for w in chunk:
+            result.append({'text': w['raw'], 'line_idx': w['line_idx'],
+                           'start': round(t, 4), 'end': round(t + WORD_SLOT * 0.85, 4)})
+            t += WORD_SLOT
+        return result
+
+
+def postprocess_timestamps(data, min_gap=0.02, max_word_dur=3.0):
+    if not data: return data
+    data.sort(key=lambda x: x['start'])
+    cleaned = [dict(data[0])]
+    for item in data[1:]:
+        prev, cur = cleaned[-1], dict(item)
+        if cur['start'] < prev['end'] + min_gap:
+            cur['start'] = prev['end'] + min_gap
+        if cur['end'] - cur['start'] > max_word_dur:
+            cur['end'] = cur['start'] + min(1.2, max_word_dur)
+        if cur['end'] <= cur['start']:
+            cur['end'] = cur['start'] + 0.12
+        cleaned.append(cur)
+    return cleaned
+
+
+# ---------------------------------------------------------------------------
+# Отрисовка текста
+# ---------------------------------------------------------------------------
+
+def draw_brat_pixelated(surf, text, font, color, out_color, out_w, pos):
+    cache_key = f"{text}_{color}_{out_color}_{out_w}_{font.get_height()}"
+    if cache_key not in _text_cache:
+        SW, SH = 0.72, 1.4
+        main_raw = font.render(text, False, color)
+        tw, th   = main_raw.get_size()
+        canvas   = pygame.Surface((tw + out_w*2 + 10, th + out_w*2 + 10), pygame.SRCALPHA)
+        if out_w > 0:
+            out_raw = font.render(text, False, out_color)
+            for dx in range(-out_w, out_w + 1):
+                for dy in range(-out_w, out_w + 1):
+                    if dx == 0 and dy == 0: continue
+                    canvas.blit(out_raw, (out_w + dx, out_w + dy))
+        canvas.blit(main_raw, (out_w, out_w))
+        sw_size   = (int(canvas.get_width() * SW), int(canvas.get_height() * SH))
+        stretched = pygame.transform.smoothscale(canvas, sw_size)
+        px    = 1.7
+        small = pygame.transform.scale(stretched,
+                    (max(1, int(sw_size[0]//px)), max(1, int(sw_size[1]//px))))
+        _text_cache[cache_key] = pygame.transform.scale(small, sw_size)
+    surf.blit(_text_cache[cache_key], pos)
+
+
+def render_text_overlay(surface, font, data, lines_meta, curr_t, t_rgb, o_rgb, o_w, y_p):
+    """Рисует только текст поверх фона. Фон уже должен быть на surface."""
+    active_idx = -1
+    for idx, meta in lines_meta.items():
+        if meta['start'] <= curr_t <= meta['end'] + 0.15:
+            active_idx = idx
+            break
+
+    if active_idx == -1:
+        return
+
+    line_words    = [w for w in data if w['line_idx'] == active_idx]
+    wrapped_lines = []
+    curr_line, curr_lw, max_lw = [], 0, W - 60
+    for w in line_words:
+        ww = int(font.size(w['text'] + " ")[0] * 0.72)
+        if curr_lw + ww > max_lw:
+            wrapped_lines.append(curr_line)
+            curr_line, curr_lw = [w], ww
+        else:
+            curr_line.append(w)
+            curr_lw += ww
+    wrapped_lines.append(curr_line)
+
+    line_h  = int(font.get_height() * 1.3)
+    total_h = len(wrapped_lines) * line_h
+    start_y = y_p
+    if start_y + total_h > H - 80:
+        start_y = H - 80 - total_h
+
+    draw_y = start_y
+    for line in wrapped_lines:
+        tw     = sum(int(font.size(w['text'] + " ")[0] * 0.72) for w in line)
+        draw_x = (W - tw) // 2
+        for w in line:
+            if curr_t >= w['start']:
+                if curr_t >= w['end']:
+                    disp = w['text'] + " "
+                else:
+                    p  = (curr_t - w['start']) / max(0.001, w['end'] - w['start'])
+                    nc = min(len(w['text']), int(len(w['text']) * p + 1))
+                    disp = w['text'][:nc] + " "
+                draw_brat_pixelated(surface, disp, font, t_rgb, o_rgb, o_w, (draw_x, draw_y))
+            draw_x += int(font.size(w['text'] + " ")[0] * 0.72)
+        draw_y += line_h
+
+
+# ---------------------------------------------------------------------------
+# ОСНОВНОЙ КЛАСС
+# ---------------------------------------------------------------------------
+
+class ScimbaProgaPro:
+    def __init__(self):
+        self.root = ctk.CTk()
+        self.root.title("SCIMBAPROGA PRO - v13 Final")
+        self.root.geometry("1200x900")
+        self.root.configure(fg_color="#000000")
+
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        self.full_audio   = ctk.StringVar()
+        self.vocal_audio  = ctk.StringVar()
+        self.lyrics_path  = ctk.StringVar()
+        self.bg_path      = ctk.StringVar()
+
+        self.text_color    = "#FFFFFF"
+        self.outline_color = "#000000"
+        self.font_size     = ctk.IntVar(value=60)
+        self.blur_val      = ctk.IntVar(value=5)
+        self.outline_width = ctk.IntVar(value=2)
+        self.y_pos         = ctk.IntVar(value=400)
+        self.delay_ms      = ctk.IntVar(value=250)
+        self.model_size    = ctk.StringVar(value="small")
+        self.confidence_threshold = ctk.DoubleVar(value=0.45)
+
+        self.raw_bg_image = None
+        self.is_analyzing = False
+
+        self.BANNED_WORDS = {
+            'припев','куплет','бридж','интро','аутро','соло',
+            'хорус','chorus','bridge','verse','intro','outro','solo'
+        }
+
+        self.create_widgets()
+        self.update_preview()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+
+    def on_closing(self):
+        if self.is_analyzing:
+            if messagebox.askokcancel("Выход", "Анализ ещё идёт. Прервать?"):
+                self.root.destroy()
+        else:
+            self.root.destroy()
+
+    def clean_lyrics(self, text):
+        text = text.replace(',', '')
+        text = re.sub(r'\[.*?\]|\(.*?\)', '', text)
+        final_chunks, MAX_WORDS = [], 5
+        for line in text.split('\n'):
+            words = [w for w in line.split()
+                     if w.lower().strip('*').strip(':') not in self.BANNED_WORDS]
+            if not words: continue
+            n = len(words)
+            if n <= MAX_WORDS:
+                final_chunks.append(" ".join(words).lower())
+            else:
+                num_chunks = (n + MAX_WORDS - 1) // MAX_WORDS
+                avg, rem, start = n // num_chunks, n % num_chunks, 0
+                for i in range(num_chunks):
+                    size = avg + (1 if i < rem else 0)
+                    final_chunks.append(" ".join(words[start:start+size]).lower())
+                    start += size
+        return final_chunks
+
+    def create_widgets(self):
+        self.root.grid_columnconfigure(1, weight=1)
+        left = ctk.CTkFrame(self.root, width=500, corner_radius=0, fg_color="#000000")
+        left.grid(row=0, column=0, sticky="nsew", padx=20, pady=20)
+
+        ctk.CTkLabel(left, text="SCIMBAPROGA PRO",
+                     font=("Arial", 32, "bold"), text_color="#FFFFFF").pack(pady=20)
+
+        self.add_picker(left, "1. Трек (MP3/WAV)",     self.full_audio)
+        self.add_picker(left, "2. Вокал (vocal.wav)",  self.vocal_audio)
+        self.add_picker(left, "3. Текст (lyrics.txt)", self.lyrics_path)
+        self.add_picker(left, "4. Фон (Видео/Фото)",   self.bg_path, cmd=self.load_bg_preview)
+
+        m_frame = ctk.CTkFrame(left, fg_color="transparent")
+        m_frame.pack(fill="x", pady=10)
+        ctk.CTkLabel(m_frame, text="Модель AI:", text_color="white").pack(side="left", padx=10)
+        ctk.CTkOptionMenu(m_frame, values=["small", "medium"],
+                          variable=self.model_size,
+                          fg_color="#333333", button_color="#444444").pack(side="left")
+
+        self.add_slider(left, "Размер текста",  self.font_size,     10,  200)
+        self.add_slider(left, "Позиция (Y)",    self.y_pos,         50,  750)
+        self.add_slider(left, "Размытие фона",  self.blur_val,       0,   30)
+        self.add_slider(left, "Обводка",        self.outline_width,  0,   15)
+        self.add_slider(left, "Задержка (мс)",  self.delay_ms,       -1000, 1000)
+
+        ctk.CTkLabel(left, text="Confidence Whisper",
+                     text_color="#AAAAAA", font=("Arial", 11)).pack(anchor="w")
+        ctk.CTkSlider(left, from_=0.0, to=1.0,
+                      variable=self.confidence_threshold,
+                      button_color="#FFFFFF").pack(fill="x")
+
+        c_frame = ctk.CTkFrame(left, fg_color="transparent")
+        c_frame.pack(fill="x", pady=15)
+        ctk.CTkButton(c_frame, text="Цвет текста", fg_color="#FFFFFF",
+                      text_color="#000000", font=("Arial", 12, "bold"),
+                      command=self.pick_txt).pack(side="left", expand=True, padx=5)
+        ctk.CTkButton(c_frame, text="Цвет обводки", fg_color="#FFFFFF",
+                      text_color="#000000", font=("Arial", 12, "bold"),
+                      command=self.pick_out).pack(side="left", expand=True, padx=5)
+
+        self.prog = ctk.CTkProgressBar(left, progress_color="#FFFFFF", fg_color="#222222")
+        self.prog.pack(fill="x", pady=20)
+        self.prog.set(0)
+        self.timer_lbl  = ctk.CTkLabel(left, text="0.0s", font=("Courier", 16), text_color="white")
+        self.timer_lbl.pack()
+        self.status_lbl = ctk.CTkLabel(left, text="", font=("Arial", 11), text_color="#AAAAAA")
+        self.status_lbl.pack()
+
+        self.btn_run = ctk.CTkButton(left, text="НАЧАТЬ АНАЛИЗ",
+                                     fg_color="#FFFFFF", text_color="#000000",
+                                     font=("Arial", 16, "bold"), height=50,
+                                     command=self.start_analysis)
+        self.btn_run.pack(fill="x", pady=10)
+
+        btn_row = ctk.CTkFrame(left, fg_color="transparent")
+        btn_row.pack(fill="x", pady=5)
+
+        self.btn_play = ctk.CTkButton(btn_row, text="▶  ПЛЕЕР",
+                                      fg_color="#FF3131", hover_color="#CC0000",
+                                      text_color="#FFFFFF",
+                                      font=("Arial", 15, "bold"),
+                                      height=50, state="disabled",
+                                      command=self.run_player)
+        self.btn_play.pack(side="left", expand=True, padx=(0, 4))
+
+        self.btn_export = ctk.CTkButton(btn_row, text="⬇  ЭКСПОРТ",
+                                        fg_color="#1E90FF", hover_color="#1565C0",
+                                        text_color="#FFFFFF",
+                                        font=("Arial", 15, "bold"),
+                                        height=50, state="disabled",
+                                        command=self.run_export)
+        self.btn_export.pack(side="left", expand=True, padx=(4, 0))
+
+        self.pre_container = ctk.CTkFrame(self.root, fg_color="white",
+                                          corner_radius=0, border_width=3, border_color="red")
+        self.pre_container.grid(row=0, column=1, padx=50)
+        self.pre_label = ctk.CTkLabel(self.pre_container, text="", bg_color="transparent")
+        self.pre_label.pack(padx=2, pady=2)
+
+    def add_picker(self, master, txt, var, cmd=None):
+        f = ctk.CTkFrame(master, fg_color="transparent")
+        f.pack(fill="x", pady=5)
+        ctk.CTkLabel(f, text=txt, text_color="#AAAAAA", font=("Arial", 11)).pack(anchor="w")
+        ctk.CTkEntry(f, textvariable=var, fg_color="#111111",
+                     border_color="#333333").pack(side="left", fill="x", expand=True, padx=(0, 5))
+        ctk.CTkButton(f, text="...", width=40, fg_color="#FFFFFF",
+                      text_color="#000000", command=lambda: self.browse(var, cmd)).pack(side="right")
+
+    def browse(self, var, cmd):
+        file = filedialog.askopenfilename()
+        if file:
+            var.set(file)
+            if cmd: cmd()
+
+    def add_slider(self, master, txt, var, f, t):
+        ctk.CTkLabel(master, text=txt, text_color="white").pack(anchor="w")
+        ctk.CTkSlider(master, from_=f, to=t, variable=var,
+                      button_color="#FFFFFF",
+                      command=lambda x: self.update_preview()).pack(fill="x")
+
+    def pick_txt(self):
+        c = colorchooser.askcolor(initialcolor=self.text_color)[1]
+        if c: self.text_color = c
+        self.update_preview()
+
+    def pick_out(self):
+        c = colorchooser.askcolor(initialcolor=self.outline_color)[1]
+        if c: self.outline_color = c
+        self.update_preview()
+
+    def load_bg_preview(self):
+        p = self.bg_path.get()
+        if not p or not os.path.exists(p): return
+        try:
+            if p.lower().endswith(('.mp4', '.mov', '.avi')):
+                cap = cv2.VideoCapture(p)
+                ret, frame = cap.read()
+                if ret:
+                    self.raw_bg_image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                cap.release()
+            else:
+                self.raw_bg_image = Image.open(p).convert("RGB")
+            self.update_preview()
+        except Exception:
+            pass
+
+    def update_preview(self):
+        pw, ph = W // 2, H // 2
+        if self.raw_bg_image:
+            img = self.raw_bg_image.resize((pw, ph), Image.Resampling.LANCZOS)
+            if self.blur_val.get() > 0:
+                img = img.filter(ImageFilter.GaussianBlur(radius=self.blur_val.get() / 2))
+        else:
+            img = Image.new("RGB", (pw, ph), "white")
+        draw = ImageDraw.Draw(img)
+        try:
+            font = ImageFont.truetype("arial.ttf", self.font_size.get() // 2)
+        except Exception:
+            font = ImageFont.load_default()
+        draw.text((pw // 2, self.y_pos.get() // 2), "SCIMBA\nPROGA",
+                  fill=self.text_color, font=font, anchor="mm", align="center",
+                  stroke_width=self.outline_width.get() // 2, stroke_fill=self.outline_color)
+        self.tk_img = ImageTk.PhotoImage(img)
+        self.pre_label.configure(image=self.tk_img)
+
+    def set_status(self, text):
+        self.root.after(0, lambda: self.status_lbl.configure(text=text))
+
+    def start_analysis(self):
+        if not os.path.exists(self.full_audio.get()):
+            messagebox.showerror("Error", "Трек не найден!"); return
+        if not os.path.exists(self.lyrics_path.get()):
+            messagebox.showerror("Error", "Файл текста не найден!"); return
+        if os.path.exists("app_sync_cache.json"):
+            os.remove("app_sync_cache.json")
+        self.is_analyzing = True
+        self.prog.set(0)
+        self.btn_run.configure(state="disabled")
+        self.btn_play.configure(state="disabled")
+        self.btn_export.configure(state="disabled")
+        self.analysis_start_time = time.time()
+        threading.Thread(target=self.analyze_thread, daemon=True).start()
+        self.tick()
+
+    def tick(self):
+        if self.is_analyzing:
+            self.timer_lbl.configure(text=f"{time.time() - self.analysis_start_time:.1f}s")
+            self.root.after(100, self.tick)
+
+    def analyze_thread(self):
+        try:
+            self.set_status("Загрузка модели Whisper...")
+            self.root.after(0, lambda: self.prog.set(0.05))
+            model = WhisperModel(self.model_size.get(), device=self.device, compute_type="int8")
+
+            self.set_status("Читаем текст...")
+            self.root.after(0, lambda: self.prog.set(0.10))
+            with open(self.lyrics_path.get(), "r", encoding="utf-8") as f:
+                user_lines = self.clean_lyrics(f.read())
+
+            self.set_status("Транскрибируем вокал...")
+            self.root.after(0, lambda: self.prog.set(0.20))
+            target = (self.vocal_audio.get()
+                      if os.path.exists(self.vocal_audio.get())
+                      else self.full_audio.get())
+
+            segments, _ = model.transcribe(
+                target, word_timestamps=True, language="ru",
+                vad_filter=True, vad_parameters={"min_silence_duration_ms": 300},
+                condition_on_previous_text=False, no_speech_threshold=0.6)
+
+            self.set_status("Фильтруем слова...")
+            self.root.after(0, lambda: self.prog.set(0.45))
+            conf_thresh = self.confidence_threshold.get()
+            det_words = []
+            for s in segments:
+                for w in s.words:
+                    if w.probability >= conf_thresh:
+                        det_words.append({'text': w.word.strip().lower(),
+                                          'start': w.start, 'end': w.end, 'prob': w.probability})
+
+            if not det_words:
+                raise ValueError("Whisper не распознал ни одного слова.\nСнизьте Confidence.")
+
+            file_words = []
+            for i, line in enumerate(user_lines):
+                for word in line.split():
+                    clean_f = re.sub(r'[^\w]', '', word).lower()
+                    if clean_f:
+                        file_words.append({'text': clean_f, 'line_idx': i, 'raw': word})
+
+            self.set_status("DTW-выравнивание...")
+            self.root.after(0, lambda: self.prog.set(0.55))
+            path = align_words_dtw(file_words, det_words)
+
+            self.set_status("Собираем метки...")
+            self.root.after(0, lambda: self.prog.set(0.70))
+            SIM_THRESHOLD = 40
+            path_map = {}
+            for fi, di in path:
+                sim = _word_similarity(file_words[fi]['text'], det_words[di]['text'])
+                if sim >= SIM_THRESHOLD:
+                    if fi not in path_map or sim > path_map[fi][1]:
+                        path_map[fi] = (di, sim)
+
+            final_data, left_anchor_end, i = [], 0.3, 0
+            while i < len(file_words):
+                if i in path_map:
+                    di, _ = path_map[i]
+                    final_data.append({'text': file_words[i]['raw'],
+                                       'line_idx': file_words[i]['line_idx'],
+                                       'start': det_words[di]['start'],
+                                       'end': det_words[di]['end']})
+                    left_anchor_end = det_words[di]['end']
+                    i += 1
+                else:
+                    j = i + 1
+                    while j < len(file_words) and j not in path_map:
+                        j += 1
+                    right_start = (det_words[path_map[j][0]]['start']
+                                   if j < len(file_words)
+                                   else left_anchor_end + SINGING_GAP - 0.01)
+                    placed = place_missing_words(file_words[i:j], left_anchor_end, right_start)
+                    final_data.extend(placed)
+                    if placed:
+                        left_anchor_end = placed[-1]['end']
+                    i = j
+
+            self.set_status("Постобработка...")
+            self.root.after(0, lambda: self.prog.set(0.90))
+            final_data = postprocess_timestamps(final_data)
+
+            with open("app_sync_cache.json", "w", encoding="utf-8") as f:
+                json.dump(final_data, f, ensure_ascii=False, indent=2)
+
+            self.root.after(0, self.finish_analysis)
+        except Exception as e:
+            self.is_analyzing = False
+            self.root.after(0, lambda: self.btn_run.configure(state="normal"))
+            self.root.after(0, lambda: self.status_lbl.configure(text="Ошибка!"))
+            self.root.after(0, lambda: messagebox.showerror("Error", str(e)))
+
+    def finish_analysis(self):
+        self.is_analyzing = False
+        self.prog.set(1)
+        self.btn_run.configure(state="normal")
+        self.btn_play.configure(state="normal")
+        self.btn_export.configure(state="normal")
+        self.status_lbl.configure(text="Готово ✓")
+        messagebox.showinfo("Done", "Анализ завершён!")
+
+    def run_player(self):
+        params = dict(
+            audio=self.full_audio.get(), bg_p=self.bg_path.get(),
+            t_col=self.text_color, o_col=self.outline_color,
+            f_size=self.font_size.get(), o_w=self.outline_width.get(),
+            y_p=self.y_pos.get(), delay_ms=self.delay_ms.get(),
+            blur=self.blur_val.get()
+        )
+        threading.Thread(target=lambda: run_pygame_player(**params), daemon=True).start()
+
+    def run_export(self):
+        out_path = filedialog.asksaveasfilename(
+            defaultextension=".mp4",
+            filetypes=[("MP4 video", "*.mp4")],
+            title="Сохранить как...")
+        if not out_path:
+            return
+        self.btn_export.configure(state="disabled")
+        self.btn_play.configure(state="disabled")
+        self.set_status("Экспорт...")
+        params = dict(
+            out_path=out_path,
+            audio=self.full_audio.get(), bg_p=self.bg_path.get(),
+            t_col=self.text_color, o_col=self.outline_color,
+            f_size=self.font_size.get(), o_w=self.outline_width.get(),
+            y_p=self.y_pos.get(), delay_ms=self.delay_ms.get(),
+            blur=self.blur_val.get(),
+            status_cb=self.set_status,
+            prog_cb=lambda v: self.root.after(0, lambda: self.prog.set(v))
+        )
+        threading.Thread(target=lambda: self._export_wrapper(params), daemon=True).start()
+
+    def _export_wrapper(self, params):
+        try:
+            export_video(**params)
+            self.root.after(0, lambda: self.status_lbl.configure(text="Экспорт завершён ✓"))
+            self.root.after(0, lambda: messagebox.showinfo("Готово",
+                f"Видео сохранено:\n{params['out_path']}"))
+        except Exception as e:
+            self.root.after(0, lambda: messagebox.showerror("Ошибка", str(e)))
+            self.root.after(0, lambda: self.status_lbl.configure(text="Ошибка!"))
+        finally:
+            self.root.after(0, lambda: self.btn_export.configure(state="normal"))
+            self.root.after(0, lambda: self.btn_play.configure(state="normal"))
+            self.root.after(0, lambda: self.prog.set(1))
+
+
+# ---------------------------------------------------------------------------
+# ПЛЕЕР (60fps, полное разрешение)
+# ---------------------------------------------------------------------------
+
+def run_pygame_player(audio, bg_p, t_col, o_col, f_size, o_w, y_p, delay_ms, blur):
+    _text_cache.clear()
+    with open("app_sync_cache.json", "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    lines_meta = {}
+    for w in data:
+        idx = w['line_idx']
+        if idx not in lines_meta:
+            lines_meta[idx] = {'start': w['start'], 'end': w['end']}
+        else:
+            lines_meta[idx]['start'] = min(lines_meta[idx]['start'], w['start'])
+            lines_meta[idx]['end']   = max(lines_meta[idx]['end'],   w['end'])
+
+    pygame.init()
+    screen = pygame.display.set_mode((W, H))
+    pygame.display.set_caption("SCIMBA PLAYER")
+    clock = pygame.time.Clock()
+    font  = pygame.font.SysFont("Arial", f_size, bold=True)
+    t_rgb = tuple(int(t_col.lstrip('#')[i:i+2], 16) for i in (0, 2, 4))
+    o_rgb = tuple(int(o_col.lstrip('#')[i:i+2], 16) for i in (0, 2, 4))
+
+    is_video = bg_p.lower().endswith(('.mp4', '.mov', '.avi'))
+    cap      = cv2.VideoCapture(bg_p) if is_video else None
+    static_bg = None
+
+    # ИСПРАВЛЕННЫЙ БЛОК ЗАГРУЗКИ КАРТИНКИ
+    if not is_video and bg_p and os.path.exists(bg_p):
+        try:
+            img_pil = Image.open(bg_p).convert("RGB")
+            img = np.array(img_pil)
+            img = cv2.resize(img, (W, H), interpolation=cv2.INTER_LANCZOS4)
+            if blur > 0:
+                k = blur * 2 + 1
+                img = cv2.GaussianBlur(img, (k, k), 0)
+            static_bg = pygame.surfarray.make_surface(img.swapaxes(0, 1))
+        except Exception as e:
+            print(f"Ошибка загрузки картинки: {e}")
+
+    audio_dur = (MP3(audio).info.length if audio.endswith('.mp3') else WAVE(audio).info.length)
+    pygame.mixer.music.load(audio)
+    pygame.mixer.music.play()
+    start_perf  = time.perf_counter()
+    seek_offset = 0.0
+    paused      = False
+    p_moment    = 0.0
+    running     = True
+
+    while running:
+        if not paused:
+            real_t = (time.perf_counter() - start_perf) + seek_offset
+            curr_t = real_t - (delay_ms / 1000.0)
+
+        # Фон (теперь по умолчанию белый, чтобы не было черноты)
+        screen.fill((255, 255, 255))
+        if is_video and cap:
+            cap.set(cv2.CAP_PROP_POS_MSEC, real_t * 1000)
+            ret, frame = cap.read()
+            if ret:
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                frame = cv2.resize(frame, (W, H), interpolation=cv2.INTER_LINEAR)
+                if blur > 0:
+                    k = blur * 2 + 1
+                    frame = cv2.GaussianBlur(frame, (k, k), 0)
+                surf = pygame.surfarray.make_surface(frame.swapaxes(0, 1))
+                screen.blit(surf, (0, 0))
+        elif static_bg:
+            screen.blit(static_bg, (0, 0))
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_SPACE:
+                    paused = not paused
+                    if paused:
+                        pygame.mixer.music.pause()
+                        p_moment = time.perf_counter()
+                    else:
+                        pygame.mixer.music.unpause()
+                        start_perf += time.perf_counter() - p_moment
+            if event.type == pygame.MOUSEBUTTONDOWN and event.pos[1] > H - 50:
+                seek_offset = (event.pos[0] / W) * audio_dur
+                pygame.mixer.music.play(start=seek_offset)
+                start_perf = time.perf_counter()
+                paused = False
+
+        render_text_overlay(screen, font, data, lines_meta, curr_t, t_rgb, o_rgb, o_w, y_p)
+
+        pygame.draw.rect(screen, (80, 80, 80), (0, H - 10, W, 10))
+        prog_w = int((real_t / audio_dur) * W) if audio_dur > 0 else 0
+        pygame.draw.rect(screen, (220, 30, 30), (0, H - 10, prog_w, 10))
+
+        pygame.display.flip()
+        clock.tick(FPS)
+
+    if cap: cap.release()
+    pygame.quit()
+
+# ---------------------------------------------------------------------------
+# ЭКСПОРТ
+# ---------------------------------------------------------------------------
+
+def export_video(out_path, audio, bg_p, t_col, o_col, f_size, o_w, y_p, delay_ms, blur, status_cb=None, prog_cb=None):
+    def _st(s):
+        if status_cb: status_cb(s)
+
+    with open("app_sync_cache.json", "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    lines_meta = {}
+    for w in data:
+        idx = w['line_idx']
+        if idx not in lines_meta:
+            lines_meta[idx] = {'start': w['start'], 'end': w['end']}
+        else:
+            lines_meta[idx]['start'] = min(lines_meta[idx]['start'], w['start'])
+            lines_meta[idx]['end']   = max(lines_meta[idx]['end'],   w['end'])
+
+    audio_dur = (MP3(audio).info.length if audio.endswith('.mp3') else WAVE(audio).info.length)
+    total_frames = int(audio_dur * FPS) + 1
+
+    _st("Инициализация...")
+    pygame.init()
+    surface = pygame.Surface((W, H))
+    font    = pygame.font.SysFont("Arial", f_size, bold=True)
+    t_rgb   = tuple(int(t_col.lstrip('#')[i:i+2], 16) for i in (0, 2, 4))
+    o_rgb   = tuple(int(o_col.lstrip('#')[i:i+2], 16) for i in (0, 2, 4))
+
+    is_video  = bg_p.lower().endswith(('.mp4', '.mov', '.avi'))
+    cap       = cv2.VideoCapture(bg_p) if is_video else None
+    static_bg_arr = None
+
+    if not is_video and bg_p and os.path.exists(bg_p):
+        try:
+            img_pil = Image.open(bg_p).convert("RGB")
+            img = np.array(img_pil)
+            img = cv2.resize(img, (W, H), interpolation=cv2.INTER_LANCZOS4)
+            if blur > 0:
+                k = blur * 2 + 1
+                img = cv2.GaussianBlur(img, (k, k), 0)
+            static_bg_arr = img
+        except Exception as e:
+            print(f"Ошибка загрузки картинки при экспорте: {e}")
+
+    tmp_video = out_path.replace(".mp4", "_tmp.mp4")
+    ffmpeg_cmd = [
+        "ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
+        "-s", f"{W}x{H}", "-pix_fmt", "rgb24", "-r", str(FPS),
+        "-i", "pipe:0", "-vcodec", "libx264", "-preset", "medium",
+        "-crf", "18", "-pix_fmt", "yuv420p", tmp_video
+    ]
+
+    try:
+        proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise RuntimeError("ffmpeg не найден. Установите ffmpeg.")
+
+    _st("Рендерим кадры...")
+    for frame_idx in range(total_frames):
+        real_t = frame_idx / FPS
+        curr_t = real_t - (delay_ms / 1000.0)
+
+        surface.fill((255, 255, 255))
+        if is_video and cap:
+            cap.set(cv2.CAP_PROP_POS_MSEC, real_t * 1000)
+            ret, fr = cap.read()
+            if ret:
+                fr = cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)
+                fr = cv2.resize(fr, (W, H))
+                if blur > 0:
+                    k = blur * 2 + 1
+                    fr = cv2.GaussianBlur(fr, (k, k), 0)
+                surf = pygame.surfarray.make_surface(fr.swapaxes(0, 1))
+                surface.blit(surf, (0, 0))
+        elif static_bg_arr is not None:
+            surf = pygame.surfarray.make_surface(static_bg_arr.swapaxes(0, 1))
+            surface.blit(surf, (0, 0))
+
+        render_text_overlay(surface, font, data, lines_meta, curr_t, t_rgb, o_rgb, o_w, y_p)
+        raw = pygame.surfarray.array3d(surface).swapaxes(0, 1).astype(np.uint8)
+        proc.stdin.write(raw.tobytes())
+
+        if prog_cb and frame_idx % 30 == 0:
+            prog_cb(frame_idx / total_frames * 0.85)
+
+    proc.stdin.close()
+    proc.wait()
+    if cap: cap.release()
+
+    _st("Добавляем аудио...")
+    ffmpeg_mux = ["ffmpeg", "-y", "-i", tmp_video, "-i", audio, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", out_path]
+    subprocess.run(ffmpeg_mux, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    if os.path.exists(tmp_video): os.remove(tmp_video)
+    _st("Готово ✓")
+
+if __name__ == "__main__":
+    ScimbaProgaPro().root.mainloop()
